@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cercle</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon.svg"><meta name="theme-color" content="#14121c">
+<style>
+:root{--bg:#14121c;--panel:#1c1928;--line:#2c2840;--tx:#ebe7f4;--dim:#8d86a3;--ac:#9b87f5;--me:#5b45d6}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.4 "Avenir Next","Segoe UI",system-ui,sans-serif;display:grid;grid-template-columns:320px 1fr;overflow:hidden;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,input{font:inherit;color:inherit}
+input{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px;width:100%}
+button{background:var(--ac);color:#15101f;border:0;border-radius:10px;padding:11px 14px;font-weight:600;cursor:pointer}
+button.ghost{background:none;color:var(--tx);font-weight:500;border-radius:10px;width:100%;display:flex;justify-content:space-between;text-align:left}
+button.ghost:hover,button.ghost.on{background:var(--panel)}
+button.alt{background:var(--panel);color:var(--tx);border:1px solid var(--line)}
+:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+h1{margin:0;font:600 32px Georgia,serif}
+.dim{color:var(--dim);font-size:14px}
+#auth{position:fixed;inset:0;background:var(--bg);display:grid;place-items:center;padding:20px;z-index:5}
+#af{width:min(340px,100%);display:grid;gap:10px}
+#side{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;padding:16px 12px}
+#side header{padding:0 4px 14px}
+#me{font:600 20px Georgia,serif}
+#fl{flex:1;overflow:auto;display:grid;align-content:start;gap:2px}
+.u{background:var(--ac);color:#15101f;border-radius:99px;padding:0 8px;font-size:13px}
+#addf{display:flex;gap:8px;padding-top:12px}
+#main{display:flex;flex-direction:column;min-width:0;min-height:0}
+#empty{margin:auto;padding:24px;text-align:center}
+#chat{display:flex;flex-direction:column;flex:1;min-height:0}
+#chat[hidden],#empty[hidden],#none[hidden]{display:none}
+#bar{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);font-weight:600}
+#back{display:none;background:none;color:var(--tx);padding:4px 8px;font-size:20px}
+#msgs{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:6px}
+.b{max-width:78%;padding:9px 13px;border-radius:16px;background:var(--panel);align-self:flex-start;overflow-wrap:anywhere;white-space:pre-wrap}
+.b.mine{background:var(--me);align-self:flex-end}
+#sf{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+#err{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#3a1f2b;border:1px solid #7a3550;padding:10px 14px;border-radius:10px;z-index:9;max-width:90%}
+#err:empty{display:none}
+@media(max-width:700px){
+ body{grid-template-columns:1fr}
+ body.chat #side,body:not(.chat) #main{display:none}
+ #back{display:block}
+}
+</style></head><body>
+<div id="auth"><form id="af2" style="width:min(340px,100%);display:grid;gap:10px">
+ <h1>Cercle</h1><p class="dim" style="margin:0 0 6px">Messagerie privée entre amis.</p>
+ <input id="n" placeholder="Nom unique" autocomplete="username" maxlength="20">
+ <input id="p" type="password" placeholder="Mot de passe" autocomplete="current-password">
+ <button>Se connecter</button><button type="button" id="reg" class="alt">Créer le compte</button>
+</form></div>
+<aside id="side">
+ <header><div id="me"></div><div class="dim">Ton numéro : <span id="ser"></span></div></header>
+ <div id="fl"></div>
+ <p id="none" class="dim" style="padding:8px">Aucun ami pour l'instant. Ajoute quelqu'un avec son nom ou son numéro LX-…</p>
+ <form id="addf"><input id="q" placeholder="Nom ou numéro LX-…"><button>Ajouter</button></form>
+</aside>
+<main id="main">
+ <div id="empty" class="dim">Choisis un ami pour discuter.</div>
+ <section id="chat" hidden>
+  <div id="bar"><button id="back" aria-label="Retour">←</button><span id="who"></span></div>
+  <div id="msgs"></div>
+  <form id="sf"><input id="t" placeholder="Écris un message" autocomplete="off"><button>Envoyer</button></form>
+ </section>
+</main>
+<div id="err" role="alert"></div>
+<script>
+const $=s=>document.querySelector(s),L=localStorage;
+let ws,me,friends=[],cur=null,unread={},tries=0;
+const tx=o=>ws&&ws.readyState===1&&ws.send(JSON.stringify(o));
+const toast=t=>{const e=$('#err');e.textContent=t;clearTimeout(toast.i);toast.i=setTimeout(()=>e.textContent='',4000)};
+function connect(){
+ ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host);
+ ws.onopen=()=>{tries=0;if(L.n&&L.t)tx({t:'resume',name:L.n,token:L.t})};
+ ws.onclose=()=>setTimeout(connect,Math.min(5000,1000*++tries));
+ ws.onmessage=e=>on(JSON.parse(e.data));
+}
+function on(m){
+ if(m.t==='err')return toast(m.msg);
+ if(m.t==='logout'){L.clear();$('#auth').style.display='grid';return}
+ if(m.t==='state'){L.n=m.me.name;L.t=m.token;me=m.me;friends=m.friends;$('#auth').style.display='none';$('#me').textContent=me.name;$('#ser').textContent=me.serial;list();if(cur)tx({t:'history',with:cur});return}
+ if(m.t==='history'&&m.with===cur){$('#msgs').innerHTML='';m.msgs.forEach(bubble);return}
+ if(m.t==='msg'){const o=m.from===me.name?m.to:m.from;if(o===cur)bubble(m);else{unread[o]=(unread[o]||0)+1;list()}}
+}
+function bubble(m){const d=document.createElement('div');d.className='b'+(m.from===me.name?' mine':'');d.textContent=m.text;const c=$('#msgs');c.append(d);c.scrollTop=c.scrollHeight}
+function list(){
+ const f=$('#fl');f.innerHTML='';
+ friends.forEach(x=>{const b=document.createElement('button');b.className='ghost'+(x.name===cur?' on':'');const s=document.createElement('span');s.textContent=x.name;b.append(s);
+  if(unread[x.name]){const u=document.createElement('b');u.className='u';u.textContent=unread[x.name];b.append(u)}
+  b.onclick=()=>openChat(x.name);f.append(b)});
+ $('#none').hidden=friends.length>0;
+}
+function openChat(n){cur=n;unread[n]=0;document.body.classList.add('chat');$('#who').textContent=n;$('#msgs').innerHTML='';$('#chat').hidden=false;$('#empty').hidden=true;list();tx({t:'history',with:n})}
+$('#back').onclick=()=>{cur=null;document.body.classList.remove('chat');$('#chat').hidden=true;$('#empty').hidden=false;list()};
+$('#af2').onsubmit=e=>{e.preventDefault();tx({t:'login',name:$('#n').value,pw:$('#p').value})};
+$('#reg').onclick=()=>tx({t:'register',name:$('#n').value,pw:$('#p').value});
+$('#addf').onsubmit=e=>{e.preventDefault();if($('#q').value.trim())tx({t:'add',q:$('#q').value});$('#q').value=''};
+$('#sf').onsubmit=e=>{e.preventDefault();const text=$('#t').value.trim();if(!text||!cur)return;tx({t:'send',to:cur,text});$('#t').value=''};
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+connect();
+</script></body></html>

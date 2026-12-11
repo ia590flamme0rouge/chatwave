@@ -3,11 +3,12 @@ const { WebSocketServer } = require('ws');
 const FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 let db = { users: {}, msgs: [] };
 try { db = JSON.parse(fs.readFileSync(FILE)); } catch {}
+const ICE = process.env.ICE ? JSON.parse(process.env.ICE) : [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
 let timer;
 const save = () => { clearTimeout(timer); timer = setTimeout(() => fs.writeFile(FILE, JSON.stringify(db), () => {}), 300); };
 
 const app = express();
-['index.html','manifest.webmanifest','icon.svg','sw.js'].forEach(f=>app.get(f==='index.html'?['/','/index.html']:'/'+f,(req,res)=>res.sendFile(path.join(__dirname,f))));
+app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 const online = new Map();
@@ -17,7 +18,7 @@ const hash = (p, s) => crypto.scryptSync(p, s, 32).toString('hex');
 const pub = u => ({ name: u.name, serial: u.serial });
 const send = (ws, o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
 const push = (k, o) => (online.get(k) || []).forEach(w => send(w, o));
-const state = u => ({ t: 'state', me: pub(u), token: u.token, friends: u.friends.map(k => pub(db.users[k])) });
+const state = u => ({ t: 'state', me: pub(u), token: u.token, ice: ICE, friends: u.friends.map(k => pub(db.users[k])) });
 function login(ws, u) {
   ws.k = key(u.name);
   if (!online.has(ws.k)) online.set(ws.k, new Set());
@@ -66,6 +67,10 @@ function handle(ws, m) {
   }
   const k = key(m.with || m.to);
   if (!u.friends.includes(k)) return;
+  if (m.t === 'sig') {
+    if (!['offer', 'answer', 'ice', 'end'].includes(m.kind)) return;
+    return push(k, { t: 'sig', from: u.name, kind: m.kind, video: !!m.video, data: m.data });
+  }
   if (m.t === 'history') {
     const msgs = db.msgs.filter(x => (x.f === me && x.to === k) || (x.f === k && x.to === me)).slice(-200)
       .map(x => ({ from: db.users[x.f].name, to: db.users[x.to].name, text: x.text, ts: x.ts }));

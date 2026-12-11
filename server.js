@@ -7,7 +7,7 @@ let timer;
 const save = () => { clearTimeout(timer); timer = setTimeout(() => fs.writeFile(FILE, JSON.stringify(db), () => {}), 300); };
 
 const app = express();
-app.use(express.static(path.join(__dirname, 'public')));
+['index.html','manifest.webmanifest','icon.svg','sw.js'].forEach(f=>app.get(f==='index.html'?['/','/index.html']:'/'+f,(req,res)=>res.sendFile(path.join(__dirname,f))));
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 const online = new Map();

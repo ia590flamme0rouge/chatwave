@@ -27,18 +27,43 @@ async function init() {
 }
 ['SIGTERM', 'SIGINT'].forEach(sg => process.on(sg, () => flush().catch(() => {}).finally(() => process.exit(0))));
 
+process.on('uncaughtException', e => console.error('Erreur inattendue :', e && e.message));
+process.on('unhandledRejection', e => console.error('Promesse rejetée :', e && e.message));
 const app = express();
+app.disable('x-powered-by');
+app.use((q, r, next) => {
+  r.set({
+    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' wss://" + q.headers.host + " ws://" + q.headers.host + "; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+    'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains', 'Cross-Origin-Opener-Policy': 'same-origin',
+    'Permissions-Policy': 'camera=(self), microphone=(self), geolocation=()', 'X-Robots-Tag': 'noindex'
+  });
+  next();
+});
 const WEB = [path.join(__dirname, 'public'), __dirname].find(d => fs.existsSync(path.join(d, 'index.html')));
 if (!WEB) console.error('ERREUR : index.html introuvable (attendu dans public/ ou à côté de server.js)');
-const OK = ['index.html', 'icon.svg', 'manifest.webmanifest', 'sw.js'];
+const OK = ['index.html', 'app.js', 'icon.svg', 'manifest.webmanifest', 'sw.js'];
 app.get('/', (q, r) => WEB ? r.sendFile(path.join(WEB, 'index.html')) : r.status(500).send('index.html introuvable sur le serveur'));
 app.get('/:f', (q, r, next) => WEB && OK.includes(q.params.f) ? r.sendFile(path.join(WEB, q.params.f), e => e && next()) : next());
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
+const ALLOWED = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Boolean);
+const wss = new WebSocketServer({ server, maxPayload: 600 * 1024, verifyClient: ({ origin, req }) => {
+  if (!origin) return true;
+  try { const o = new URL(origin); return o.host === req.headers.host || o.hostname === 'localhost' || ALLOWED.includes(origin); } catch { return false; }
+} });
 const online = new Map();
 
 const key = n => String(n || '').replace(/\s+/g, ' ').trim().toLowerCase();
 const hash = (p, s) => crypto.scryptSync(p, s, 32).toString('hex');
+const sha = x => crypto.createHash('sha256').update(String(x)).digest('hex');
+const eq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+const hits = new Map();
+const peek = (k, ms) => { const now = Date.now(); return (hits.get(k) || []).filter(t => now - t < ms).length; };
+const hit = (k, ms) => { const now = Date.now(), a = (hits.get(k) || []).filter(t => now - t < ms); a.push(now); hits.set(k, a); return a.length; };
+setInterval(() => { const now = Date.now(); for (const [k, a] of hits) if (!a.length || now - a[a.length - 1] > 86400e3) hits.delete(k); }, 600e3).unref();
+const ipOf = q => { const x = String(q.headers['x-forwarded-for'] || '').split(',').map(v => v.trim()).filter(Boolean); return x.length ? x[x.length - 1] : q.socket.remoteAddress; };
+const newTok = u => { const t = crypto.randomBytes(24).toString('hex'); u.toks = [...(u.toks || []), sha(t)].slice(-5); delete u.token; return t; };
+const pwOk = (u, p) => { const h2 = hash(String(p || ''), u ? u.salt : '00'); return !!u && eq(h2, u.hash); };
 const pub = u => ({ name: u.name, serial: u.serial });
 const send = (ws, o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
 const push = (k, o) => (online.get(k) || []).forEach(w => send(w, o));
@@ -61,12 +86,14 @@ const mates = k => {
 };
 const profs = k => { const o = {}; mates(k).forEach(x => { const p = db.users[x] && db.users[x].profile; if (p) o[db.users[x].name] = p; }); return o; };
 const refresh = ks => ks.forEach(k => db.users[k] && push(k, state(db.users[k])));
-const state = u => ({ t: 'state', me: pub(u), token: u.token, ice: ICE, groups: groupsOf(key(u.name)), servers: serversOf(key(u.name)).map(s => spub(s, key(u.name))), profs: profs(key(u.name)), occ: occState(key(u.name)), friends: u.friends.map(k => pub(db.users[k])) });
-function login(ws, u) {
+const state = (u, tok) => ({ t: 'state', me: { ...pub(u), hidden: !!u.hidden }, ...(tok ? { token: tok } : {}), ice: ICE, groups: groupsOf(key(u.name)), servers: serversOf(key(u.name)).map(s => spub(s, key(u.name))), profs: profs(key(u.name)), occ: occState(key(u.name)), friends: u.friends.map(k => pub(db.users[k])) });
+function login(ws, u, tok) {
+  const prev = online.get(ws.k); if (prev) prev.delete(ws);
+  if (tok) ws.tokh = sha(tok);
   ws.k = key(u.name);
   if (!online.has(ws.k)) online.set(ws.k, new Set());
   online.get(ws.k).add(ws);
-  send(ws, state(u));
+  send(ws, state(u, tok));
 }
 
 const SYS = 'Tu es Flamme Rouge 🔥, l’assistante IA de l’appli de messagerie ChatWave. Tu parles français, avec un ton chaleureux et un peu espiègle. Réponses courtes (1 à 3 phrases) sauf si on te demande plus. Tu es une IA, tu ne prétends pas être humaine.';
@@ -113,35 +140,77 @@ async function askAI(me, text, voice) {
   } catch (e) { h.pop(); console.error('IA :', e.message); return 'Oups, je n’arrive pas à répondre pour le moment.'; }
 }
 
+function renameUser(ok, name) {
+  const nk = key(name), u = db.users[ok]; u.name = name; if (nk === ok) return;
+  db.users[nk] = u; delete db.users[ok];
+  Object.values(db.users).forEach(x => { x.friends = x.friends.map(f => f === ok ? nk : f); });
+  Object.values(db.groups).forEach(g => { g.members = g.members.map(f => f === ok ? nk : f); if (g.owner === ok) g.owner = nk; });
+  Object.values(db.servers).forEach(v => { if (ok in v.members) { v.members[nk] = v.members[ok]; delete v.members[ok]; } if (v.owner === ok) v.owner = nk; });
+  db.msgs.forEach(x => { if (x.f === ok) x.f = nk; if (x.to === ok) x.to = nk; });
+  Object.keys(db.bgs).forEach(k => { const p = k.split('|'); if (p.length === 2 && p.includes(ok)) { db.bgs[p.map(x => x === ok ? nk : x).sort().join('|')] = db.bgs[k]; delete db.bgs[k]; } });
+  if (db.ai[ok]) { db.ai[nk] = db.ai[ok]; delete db.ai[ok]; }
+  const on = online.get(ok); if (on) { online.set(nk, on); online.delete(ok); on.forEach(w => { w.k = nk; }); }
+  rooms.forEach(st => { if (st.delete(ok)) st.add(nk); });
+}
+
 function handle(ws, m) {
   const err = msg => send(ws, { t: 'err', msg });
   if (m.t === 'register') {
+    if (peek('R:' + ws.ip, 3600e3) >= 5) return err('Trop de créations de compte depuis ta connexion. Réessaie plus tard.');
     const name = String(m.name || '').replace(/\s+/g, ' ').trim(), pw = String(m.pw || '');
     if (!/^[\p{L}\p{N} _.-]{3,20}$/u.test(name)) return err('Nom : 3 à 20 caractères (lettres, chiffres, espace, _ . -)');
-    if (pw.length < 4) return err('Mot de passe : 4 caractères minimum');
+    if (pw.length < 8 || pw.length > 100) return err('Mot de passe : 8 caractères minimum');
+    if (key(pw) === key(name)) return err('Le mot de passe ne doit pas être ton nom');
     if (db.users[key(name)]) return err('Ce nom est déjà pris');
+    if (Object.keys(db.users).length >= 5000) return err('Inscriptions fermées pour le moment');
+    hit('R:' + ws.ip, 3600e3);
     const salt = crypto.randomBytes(8).toString('hex');
-    const u = db.users[key(name)] = {
-      name, salt, hash: hash(pw, salt),
-      serial: 'LX-' + crypto.randomBytes(4).toString('hex').toUpperCase(),
-      token: crypto.randomBytes(16).toString('hex'), friends: []
-    };
-    save();
-    return login(ws, u);
+    const u = db.users[key(name)] = { name, salt, hash: hash(pw, salt), serial: 'LX-' + crypto.randomBytes(4).toString('hex').toUpperCase(), toks: [], friends: [] };
+    const t = newTok(u); save();
+    return login(ws, u, t);
   }
   if (m.t === 'login') {
+    const kn = 'LN:' + key(m.name), ki = 'LI:' + ws.ip;
+    if (peek(kn, 600e3) >= 8 || peek(ki, 600e3) >= 30) return err('Trop d’essais. Réessaie dans quelques minutes.');
     const u = db.users[key(m.name)];
-    if (!u || hash(String(m.pw || ''), u.salt) !== u.hash) return err('Nom ou mot de passe incorrect');
-    return login(ws, u);
+    if (!u || !pwOk(u, m.pw)) { hit(kn, 600e3); hit(ki, 600e3); return err('Nom ou mot de passe incorrect'); }
+    const t = newTok(u); save();
+    return login(ws, u, t);
   }
   if (m.t === 'resume') {
-    const u = db.users[key(m.name)];
-    if (!u || u.token !== m.token) return send(ws, { t: 'logout' });
+    if (peek('RI:' + ws.ip, 600e3) >= 60) return send(ws, { t: 'logout' });
+    const u = db.users[key(m.name)], t = String(m.token || '');
+    const ok = u && t && ((u.toks || []).includes(sha(t)) || (u.token && eq(u.token, t)));
+    if (!ok) { hit('RI:' + ws.ip, 600e3); return send(ws, { t: 'logout' }); }
+    if (u.token) { u.toks = [...(u.toks || []), sha(t)].slice(-5); delete u.token; save(); }
+    ws.tokh = sha(t);
     return login(ws, u);
   }
   const u = ws.k && db.users[ws.k];
   if (!u) return;
   const me = key(u.name);
+  if (m.t === 'logout') { u.toks = (u.toks || []).filter(x => x !== ws.tokh); save(); return send(ws, { t: 'logout' }); }
+  if (m.t === 'logoutall') { u.toks = []; save(); (online.get(me) || []).forEach(w => send(w, { t: 'logout' })); return; }
+  if (m.t === 'chpw') {
+    if (peek('CP:' + me, 600e3) >= 5) return err('Trop d’essais, réessaie plus tard');
+    if (!pwOk(u, m.old)) { hit('CP:' + me, 600e3); return err('Ancien mot de passe incorrect'); }
+    const np = String(m.pw || ''); if (np.length < 8 || np.length > 100) return err('Nouveau mot de passe : 8 caractères minimum');
+    u.salt = crypto.randomBytes(8).toString('hex'); u.hash = hash(np, u.salt); u.toks = [ws.tokh].filter(Boolean); save();
+    (online.get(me) || []).forEach(w => w !== ws && send(w, { t: 'logout' }));
+    return send(ws, { t: 'ok', msg: 'Mot de passe changé. Les autres appareils sont déconnectés.' });
+  }
+  if (m.t === 'rename') {
+    if (peek('RN:' + me, 3600e3) >= 3) return err('Tu as changé de nom trop souvent. Réessaie plus tard.');
+    if (!pwOk(u, m.pw)) { hit('RN:' + me, 3600e3); return err('Mot de passe incorrect'); }
+    const name = String(m.name || '').replace(/\s+/g, ' ').trim();
+    if (!/^[\p{L}\p{N} _.-]{3,20}$/u.test(name)) return err('Nom : 3 à 20 caractères (lettres, chiffres, espace, _ . -)');
+    const nk = key(name); if (nk !== me && db.users[nk]) return err('Ce nom est déjà pris');
+    hit('RN:' + me, 3600e3);
+    const mt = mates(me).map(x => x === me ? nk : x);
+    renameUser(me, name); save(); refresh(mt);
+    return send(ws, { t: 'ok', msg: 'Nom changé : ' + name });
+  }
+  if (m.t === 'disc') { u.hidden = !!m.on; save(); return refresh([me]); }
   const mem = id => (db.groups[id] && db.groups[id].members.includes(me)) ? db.groups[id] : null;
   if (m.t === 'gcreate') {
     const name = String(m.name || '').replace(/\s+/g, ' ').trim().slice(0, 30);
@@ -186,6 +255,7 @@ function handle(ws, m) {
     const text = String(m.text || '').trim().slice(0, 1000); if (!text) return;
     const now = Date.now(); if (now - (aiLast.get(me) || 0) < 1500) return err('Doucement, une question à la fois 🔥');
     aiLast.set(me, now);
+    if (hit('A:' + me, 86400e3) > 150) return err('Limite quotidienne atteinte, reviens demain 🔥');
     askAI(me, text, !!m.voice).then(out => push(me, { t: 'aimsg', text: out }));
     return;
   }
@@ -283,13 +353,13 @@ function handle(ws, m) {
     let ck, tos;
     if (m.g) { const g = mem(m.g); if (!g) return; ck = g.id; tos = g.members.map(x => [x, '#' + g.id]); }
     else { const f = key(m.to); if (!u.friends.includes(f)) return; ck = [me, f].sort().join('|'); tos = [[me, db.users[f].name], [f, u.name]]; }
-    const k = String(m.k || ''), img = typeof m.img === 'string' && m.img.startsWith('data:image/') && m.img.length < 450000 ? m.img : null;
+    const k = String(m.k || ''), img = typeof m.img === 'string' && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+\/=]+$/.test(m.img) && m.img.length < 450000 ? m.img : null;
     if (!(k === 'img' ? img : /^[a-z]{2,12}$/.test(k))) return err('Fond invalide');
     const bg = db.bgs[ck] = { k, img: k === 'img' ? img : null, ts: Date.now() };
     save(); return tos.forEach(([x, c]) => push(x, { t: 'bg', conv: c, bg }));
   }
   if (m.t === 'users') {
-    const list = Object.entries(db.users).filter(([k]) => k !== me && !u.friends.includes(k))
+    const list = Object.entries(db.users).filter(([k, x]) => k !== me && !x.hidden && !u.friends.includes(k))
       .map(([k, x]) => ({ name: x.name, on: (online.get(k) || new Set()).size > 0 })).sort((a, b) => b.on - a.on).slice(0, 100);
     return send(ws, { t: 'users', list });
   }
@@ -326,12 +396,19 @@ function handle(ws, m) {
   }
 }
 
-wss.on('connection', ws => {
+wss.on('connection', (ws, req) => {
+  ws.on('error', () => {});
+  ws.ip = ipOf(req); ws.alive = true; ws.on('pong', () => { ws.alive = true; });
+  if ([...wss.clients].filter(c => c.ip === ws.ip).length > 15) return ws.close(1008, 'trop de connexions');
   ws.on('message', raw => {
+    const now = Date.now(); if (!ws.t0 || now - ws.t0 > 5000) { ws.t0 = now; ws.cnt = 0; }
+    if (++ws.cnt > 150) { if (ws.cnt > 400) ws.terminate(); return; }
     let m; try { m = JSON.parse(raw); } catch { return; }
+    if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
     try { handle(ws, m); } catch (e) { send(ws, { t: 'err', msg: 'Erreur serveur' }); }
   });
-  ws.on('close', () => { const s = online.get(ws.k); if (s) s.delete(ws); if (ws.room) vleave(ws.k, ws.room); });
+  ws.on('close', () => { const st = online.get(ws.k); if (st) st.delete(ws); if (ws.room) vleave(ws.k, ws.room); });
 });
+setInterval(() => wss.clients.forEach(c => { if (!c.alive) return c.terminate(); c.alive = false; c.ping(); }), 30000).unref();
 
 init().then(() => server.listen(process.env.PORT || 3000, () => console.log('ChatWave prêt'))).catch(e => { console.error('Démarrage impossible :', e.message); process.exit(1); });

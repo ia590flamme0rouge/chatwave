@@ -1,7 +1,7 @@
 const express = require('express'), http = require('http'), path = require('path'), fs = require('fs'), crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
-let db = { users: {}, msgs: [], groups: {}, bgs: {}, servers: {}, ai: {} };
+let db = { users: {}, msgs: [], groups: {}, bgs: {}, servers: {}, ai: {}, reads: {} };
 const ICE = process.env.ICE ? JSON.parse(process.env.ICE) : [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
 // Mémoire : Postgres si DATABASE_URL est défini (permanent), sinon fichier local (perdu sur hébergeur gratuit)
 const DBURL = process.env.DATABASE_URL;
@@ -23,7 +23,8 @@ async function init() {
     try { db = JSON.parse(fs.readFileSync(FILE)); } catch {}
     console.log('Mémoire : fichier local (temporaire sur hébergeur gratuit)');
   }
-  db.groups = db.groups || {}; db.bgs = db.bgs || {}; db.servers = db.servers || {}; db.ai = db.ai || {};
+  db.groups = db.groups || {}; db.bgs = db.bgs || {}; db.servers = db.servers || {}; db.ai = db.ai || {}; db.reads = db.reads || {};
+  db.msgs.forEach(x => { if (!x.id) x.id = rid(); });
 }
 ['SIGTERM', 'SIGINT'].forEach(sg => process.on(sg, () => flush().catch(() => {}).finally(() => process.exit(0))));
 
@@ -42,7 +43,7 @@ app.use((q, r, next) => {
 });
 const WEB = [path.join(__dirname, 'public'), __dirname].find(d => fs.existsSync(path.join(d, 'index.html')));
 if (!WEB) console.error('ERREUR : index.html introuvable (attendu dans public/ ou à côté de server.js)');
-const OK = ['index.html', 'app.js', 'icon.svg', 'manifest.webmanifest', 'sw.js'];
+const OK = ['index.html', 'app.js', 'avatar3d.js', 'icon.svg', 'manifest.webmanifest', 'sw.js'];
 app.get('/', (q, r) => WEB ? r.sendFile(path.join(WEB, 'index.html')) : r.status(500).send('index.html introuvable sur le serveur'));
 app.get('/:f', (q, r, next) => WEB && OK.includes(q.params.f) ? r.sendFile(path.join(WEB, q.params.f), e => e && next()) : next());
 const server = http.createServer(app);
@@ -65,12 +66,100 @@ const ipOf = q => { const x = String(q.headers['x-forwarded-for'] || '').split('
 const newTok = u => { const t = crypto.randomBytes(24).toString('hex'); u.toks = [...(u.toks || []), sha(t)].slice(-5); delete u.token; return t; };
 const pwOk = (u, p) => { const h2 = hash(String(p || ''), u ? u.salt : '00'); return !!u && eq(h2, u.hash); };
 const pub = u => ({ name: u.name, serial: u.serial });
+// Code de secours (mot de passe oublié) : 12 caractères, affiché une seule fois, stocké haché
+const RALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const newRec = u => { let c = ''; for (let i = 0; i < 12; i++) c += RALPH[crypto.randomInt(RALPH.length)];
+  const salt = crypto.randomBytes(8).toString('hex'); u.rec = { salt, hash: hash(c, salt) }; return c.match(/.{4}/g).join('-'); };
+const recOk = (u, c) => { const x = String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); const h2 = hash(x, u && u.rec ? u.rec.salt : '00');
+  return !!u && !!u.rec && x.length === 12 && eq(h2, u.rec.hash); };
 const send = (ws, o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
 const push = (k, o) => (online.get(k) || []).forEach(w => send(w, o));
-const gpub = g => ({ id: g.id, name: g.name, owner: db.users[g.owner].name, members: g.members.map(x => db.users[x].name) });
+const gpub = g => ({ id: g.id, name: g.name, owner: db.users[g.owner].name, members: g.members.map(x => db.users[x].name),
+  wins: Object.entries(g.wins || {}).map(([x, n]) => ({ name: db.users[x].name, n })) });
 const groupsOf = k => Object.values(db.groups).filter(g => g.members.includes(k)).map(gpub);
 const PERMS = ['write', 'invite', 'channels', 'roles', 'kick'];
 const rid = () => crypto.randomBytes(4).toString('hex');
+// ---------- Nouveautés : présence, réactions, accusés de lecture, éphémères, défis ----------
+const EPH_MS = +process.env.EPH_MS || 10000, EPH_MAX = 86400e3, DAILY_WINS = 5;
+const QUICK = ['❤️', '😂', '👍', '😮', '😢', '🔥', '👏', '🎉'];
+// Victoires de défi nécessaires pour débloquer chaque habit / accessoire (index = option du profil)
+const LOCK = { hair: [0, 0, 0, 2, 6, 4], hc: [0, 0, 0, 0, 2, 3, 5, 8], top: [0, 0, 0, 1, 2, 3, 4, 6], acc: [0, 0, 3, 8],
+  bg: { sunset: 0, ocean: 0, candy: 1, forest: 2, night: 3, lavender: 4, lava: 5, mint: 6 } };
+const isOn = k => (online.get(k) || new Set()).size > 0;
+const fpub = f => ({ name: f.name, serial: f.serial, ...(f.po === false ? {} : { on: isOn(key(f.name)), seen: f.seen || 0 }) });
+const presPush = k => { const x = db.users[k]; if (!x) return;
+  const o = { t: 'pres', name: x.name, ...(x.po === false ? { on: null } : { on: isOn(k), seen: x.seen || 0 }) };
+  x.friends.forEach(f => push(f, o)); };
+// Résout une conversation (ami, groupe ou salon) depuis un message client
+function resolveConv(me, u, m) {
+  if (m.g) { const g = db.groups[m.g]; if (!g || !g.members.includes(me)) return null;
+    return { id: 'g' + g.id, members: g.members, name: () => '#' + g.id, match: x => x.g === g.id }; }
+  if (m.s) { const sv = db.servers[m.s]; if (!sv || !(me in sv.members) || !sv.channels.some(c => c.id === m.c)) return null;
+    return { id: 's' + sv.id + '/' + m.c, members: Object.keys(sv.members), name: () => '@' + sv.id + '/' + m.c, match: x => x.s === sv.id && x.c === m.c }; }
+  const f = key(m.to || m.with); if (!f || !db.users[f] || !u.friends.includes(f)) return null;
+  return { id: 'd' + [me, f].sort().join('|'), members: [me, f], name: k2 => db.users[k2 === me ? f : me].name,
+    match: x => !x.g && !x.s && ((x.f === me && x.to === f) || (x.f === f && x.to === me)) };
+}
+const rxOut = x => { const o = {}; Object.entries(x.rx || {}).forEach(([k, e]) => { if (db.users[k]) (o[e] = o[e] || []).push(db.users[k].name); }); return o; };
+const outMsg = x => ({ id: x.id, from: db.users[x.f].name, ...(x.to ? { to: db.users[x.to].name } : {}), text: x.text, ts: x.ts,
+  ...(x.sys ? { sys: 1 } : {}), ...(x.eph ? { eph: 1, ...(x.exp ? { left: Math.max(0, x.exp - Date.now()) } : {}) } : {}),
+  ...(x.rx && Object.keys(x.rx).length ? { rx: rxOut(x) } : {}) });
+const hist = rc => db.msgs.filter(x => rc.match(x) && !(x.exp && x.exp <= Date.now())).slice(-200).map(outMsg);
+const rcptOf = (rc, me) => { const o = {}; if (db.users[me].rr === false) return o; const r = db.reads[rc.id] || {};
+  rc.members.forEach(k => { if (k !== me && r[k] && db.users[k].rr !== false) o[db.users[k].name] = r[k]; }); return o; };
+const findMsg = (id, rc) => { for (let i = db.msgs.length - 1; i >= 0; i--) { const y = db.msgs[i]; if (y.id === id && rc.match(y)) return y; } };
+// Messages éphémères : supprimés EPH_MS après lecture par tous (ou après 24 h)
+setInterval(() => {
+  const now = Date.now(), gone = new Set();
+  db.msgs.forEach(x => { if (x.eph && ((x.exp && x.exp <= now) || x.ts + EPH_MAX <= now)) gone.add(x); });
+  if (!gone.size) return;
+  db.msgs = db.msgs.filter(x => !gone.has(x)); save();
+  gone.forEach(x => {
+    if (x.g) { const g = db.groups[x.g]; if (g) g.members.forEach(k2 => push(k2, { t: 'del', conv: '#' + x.g, id: x.id })); }
+    else if (db.users[x.f] && db.users[x.to]) { push(x.f, { t: 'del', conv: db.users[x.to].name, id: x.id }); push(x.to, { t: 'del', conv: db.users[x.f].name, id: x.id }); }
+  });
+}, 2000).unref();
+// Défis de groupe
+const chals = new Map(), lastChal = new Map();
+const WORDS = ['soleil', 'plage', 'guitare', 'dauphin', 'montagne', 'fromage', 'voiture', 'chocolat', 'papillon', 'tempête', 'ordinateur', 'carnaval', 'télévision', 'éléphant', 'parapluie', 'horizon', 'aventure', 'bateau'];
+const PHRASES = ['le chat dort sur le toit', 'vive les vacances en été', 'la vague arrive sur la plage', 'chaque jour est une nouvelle chance', 'le soleil se couche sur la mer', 'les amis sont la meilleure famille'];
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const shuffle = w => { const a = [...w]; do { for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } } while (a.join('') === w); return a.join('').toUpperCase(); };
+function makeChal(kind) {
+  const r = n => crypto.randomInt(n);
+  if (kind === 'calc') { const a = 3 + r(17), b = 3 + r(17), op = ['+', '−', '×'][r(3)], v = op === '+' ? a + b : op === '−' ? a - b : a * b;
+    return { q: 'Combien font ' + a + ' ' + op + ' ' + b + ' ?', ans: String(v), show: String(v), ms: 30000 }; }
+  if (kind === 'type') { const p = PHRASES[r(PHRASES.length)]; return { q: 'Recopie le plus vite : « ' + p + ' »', ans: norm(p), show: p, ms: 40000 }; }
+  if (kind === 'word') { const w = WORDS[r(WORDS.length)]; return { q: 'Remets les lettres dans l’ordre : ' + shuffle(w), ans: norm(w), show: w, ms: 30000 }; }
+  const n = String(1 + r(100)); return { q: 'Devine le nombre mystère entre 1 et 100 !', ans: n, show: n, ms: 60000, guess: true };
+}
+const CHN = { calc: 'Calcul éclair', type: 'Course de frappe', word: 'Mot mélangé', guess: 'Nombre mystère' };
+function endChal(gid, winner) {
+  const ch = chals.get(gid); if (!ch) return;
+  clearTimeout(ch.timer); chals.delete(gid); lastChal.set(gid, Date.now());
+  const g = db.groups[gid]; if (!g) return;
+  let counted = false, text;
+  if (winner && db.users[winner]) {
+    const wu = db.users[winner], day = new Date().toISOString().slice(0, 10);
+    if (ch.joined.size >= 2) {
+      if (!wu.dw || wu.dw.d !== day) wu.dw = { d: day, n: 0 };
+      if (wu.dw.n < DAILY_WINS) {
+        wu.dw.n++; wu.wins = (wu.wins | 0) + 1; g.wins = g.wins || {}; g.wins[winner] = (g.wins[winner] | 0) + 1; counted = true;
+        const nu = [];
+        ['hair', 'hc', 'top', 'acc'].forEach(k => LOCK[k].forEach((n, i) => { if (n === wu.wins) nu.push([k, i]); }));
+        Object.entries(LOCK.bg).forEach(([k, n]) => { if (n === wu.wins) nu.push(['bg', k]); });
+        if (nu.length) push(winner, { t: 'unlock', items: nu });
+      }
+    }
+    text = '🏆 ' + wu.name + ' remporte le défi « ' + CHN[ch.kind] + ' » ! Réponse : ' + ch.show + (counted ? ' (+1 ⭐)' : ' (non comptabilisé)');
+  } else text = '⏱️ Temps écoulé sur « ' + CHN[ch.kind] + ' » ! Personne n’a trouvé. Réponse : ' + ch.show;
+  const x = { id: rid(), f: winner && db.users[winner] ? winner : ch.by, g: gid, text, ts: Date.now(), sys: 1 };
+  db.msgs.push(x); save();
+  const o = { t: 'msg', id: x.id, from: db.users[x.f].name, to: '#' + gid, text, ts: x.ts, sys: 1 };
+  g.members.forEach(k2 => { push(k2, o); push(k2, { t: 'cend', g: '#' + gid, id: ch.id, winner: winner && db.users[winner] ? db.users[winner].name : null, counted }); });
+  if (counted) refresh(g.members);
+}
+
 const clean = (x, n) => String(x || '').replace(/\s+/g, ' ').trim().slice(0, n);
 const perms = (sv, k) => (sv.roles[sv.members[k]] || {}).perms || [];
 const can = (sv, k, p) => perms(sv, k).includes(p);
@@ -84,15 +173,17 @@ const mates = k => {
   serversOf(k).forEach(v => Object.keys(v.members).forEach(x => st.add(x)));
   return [...st];
 };
-const profs = k => { const o = {}; mates(k).forEach(x => { const p = db.users[x] && db.users[x].profile; if (p) o[db.users[x].name] = p; }); return o; };
+const profs = k => { const o = {}; mates(k).forEach(x => { const p = db.users[x] && db.users[x].profile; if (p) o[db.users[x].name] = { ...p, w: db.users[x].wins | 0 }; }); return o; };
 const refresh = ks => ks.forEach(k => db.users[k] && push(k, state(db.users[k])));
-const state = (u, tok) => ({ t: 'state', me: { ...pub(u), hidden: !!u.hidden }, ...(tok ? { token: tok } : {}), ice: ICE, groups: groupsOf(key(u.name)), servers: serversOf(key(u.name)).map(s => spub(s, key(u.name))), profs: profs(key(u.name)), occ: occState(key(u.name)), friends: u.friends.map(k => pub(db.users[k])) });
+const state = (u, tok) => ({ t: 'state', me: { ...pub(u), hidden: !!u.hidden, hasRec: !!u.rec, wins: u.wins | 0, rr: u.rr !== false, po: u.po !== false }, ...(tok ? { token: tok } : {}), ice: ICE, groups: groupsOf(key(u.name)), servers: serversOf(key(u.name)).map(s => spub(s, key(u.name))), profs: profs(key(u.name)), occ: occState(key(u.name)), friends: u.friends.map(k => fpub(db.users[k])), lock: LOCK });
 function login(ws, u, tok) {
   const prev = online.get(ws.k); if (prev) prev.delete(ws);
   if (tok) ws.tokh = sha(tok);
   ws.k = key(u.name);
+  const was = isOn(ws.k);
   if (!online.has(ws.k)) online.set(ws.k, new Set());
   online.get(ws.k).add(ws);
+  if (!was) presPush(ws.k);
   send(ws, state(u, tok));
 }
 
@@ -146,7 +237,10 @@ function renameUser(ok, name) {
   Object.values(db.users).forEach(x => { x.friends = x.friends.map(f => f === ok ? nk : f); });
   Object.values(db.groups).forEach(g => { g.members = g.members.map(f => f === ok ? nk : f); if (g.owner === ok) g.owner = nk; });
   Object.values(db.servers).forEach(v => { if (ok in v.members) { v.members[nk] = v.members[ok]; delete v.members[ok]; } if (v.owner === ok) v.owner = nk; });
-  db.msgs.forEach(x => { if (x.f === ok) x.f = nk; if (x.to === ok) x.to = nk; });
+  db.msgs.forEach(x => { if (x.f === ok) x.f = nk; if (x.to === ok) x.to = nk; if (x.rx && ok in x.rx) { x.rx[nk] = x.rx[ok]; delete x.rx[ok]; } });
+  Object.values(db.groups).forEach(g => { if (g.wins && ok in g.wins) { g.wins[nk] = g.wins[ok]; delete g.wins[ok]; } });
+  Object.keys(db.reads).forEach(c => { const r = db.reads[c]; if (ok in r) { r[nk] = r[ok]; delete r[ok]; }
+    if (c[0] === 'd') { const p = c.slice(1).split('|'); if (p.includes(ok)) { db.reads['d' + p.map(x => x === ok ? nk : x).sort().join('|')] = r; delete db.reads[c]; } } });
   Object.keys(db.bgs).forEach(k => { const p = k.split('|'); if (p.length === 2 && p.includes(ok)) { db.bgs[p.map(x => x === ok ? nk : x).sort().join('|')] = db.bgs[k]; delete db.bgs[k]; } });
   if (db.ai[ok]) { db.ai[nk] = db.ai[ok]; delete db.ai[ok]; }
   const on = online.get(ok); if (on) { online.set(nk, on); online.delete(ok); on.forEach(w => { w.k = nk; }); }
@@ -166,8 +260,9 @@ function handle(ws, m) {
     hit('R:' + ws.ip, 3600e3);
     const salt = crypto.randomBytes(8).toString('hex');
     const u = db.users[key(name)] = { name, salt, hash: hash(pw, salt), serial: 'LX-' + crypto.randomBytes(4).toString('hex').toUpperCase(), toks: [], friends: [] };
-    const t = newTok(u); save();
-    return login(ws, u, t);
+    const t = newTok(u), code = newRec(u); save();
+    login(ws, u, t);
+    return send(ws, { t: 'rec', code });
   }
   if (m.t === 'login') {
     const kn = 'LN:' + key(m.name), ki = 'LI:' + ws.ip;
@@ -176,6 +271,19 @@ function handle(ws, m) {
     if (!u || !pwOk(u, m.pw)) { hit(kn, 600e3); hit(ki, 600e3); return err('Nom ou mot de passe incorrect'); }
     const t = newTok(u); save();
     return login(ws, u, t);
+  }
+  if (m.t === 'recover') {
+    const kn = 'RC:' + key(m.name), ki = 'RC:' + ws.ip;
+    if (peek(kn, 3600e3) >= 5 || peek(ki, 3600e3) >= 15) return err('Trop d’essais. Réessaie plus tard.');
+    const u2 = db.users[key(m.name)], pw = String(m.pw || '');
+    if (pw.length < 8 || pw.length > 100) return err('Nouveau mot de passe : 8 caractères minimum');
+    if (!recOk(u2, m.code)) { hit(kn, 3600e3); hit(ki, 3600e3); return err('Nom ou code de secours incorrect'); }
+    if (key(pw) === key(u2.name)) return err('Le mot de passe ne doit pas être ton nom');
+    u2.salt = crypto.randomBytes(8).toString('hex'); u2.hash = hash(pw, u2.salt); u2.toks = []; delete u2.token;
+    const t = newTok(u2), code = newRec(u2); save();
+    (online.get(key(u2.name)) || new Set()).forEach(w => send(w, { t: 'logout' }));
+    login(ws, u2, t);
+    return send(ws, { t: 'rec', code, reset: true });
   }
   if (m.t === 'resume') {
     if (peek('RI:' + ws.ip, 600e3) >= 60) return send(ws, { t: 'logout' });
@@ -191,6 +299,12 @@ function handle(ws, m) {
   const me = key(u.name);
   if (m.t === 'logout') { u.toks = (u.toks || []).filter(x => x !== ws.tokh); save(); return send(ws, { t: 'logout' }); }
   if (m.t === 'logoutall') { u.toks = []; save(); (online.get(me) || []).forEach(w => send(w, { t: 'logout' })); return; }
+  if (m.t === 'recgen') {
+    if (peek('CP:' + me, 600e3) >= 5) return err('Trop d’essais, réessaie plus tard');
+    if (!pwOk(u, m.pw)) { hit('CP:' + me, 600e3); return err('Mot de passe incorrect'); }
+    const code = newRec(u); save(); refresh([me]);
+    return send(ws, { t: 'rec', code });
+  }
   if (m.t === 'chpw') {
     if (peek('CP:' + me, 600e3) >= 5) return err('Trop d’essais, réessaie plus tard');
     if (!pwOk(u, m.old)) { hit('CP:' + me, 600e3); return err('Ancien mot de passe incorrect'); }
@@ -224,17 +338,16 @@ function handle(ws, m) {
     return push(me, { t: 'gnew', id });
   }
   if (m.t === 'ghistory') {
-    const g = mem(m.g); if (!g) return;
-    const msgs = db.msgs.filter(x => x.g === g.id).slice(-200).map(x => ({ from: db.users[x.f].name, text: x.text, ts: x.ts }));
-    return send(ws, { t: 'history', with: '#' + g.id, msgs, bg: db.bgs[g.id] });
+    const g = mem(m.g); if (!g) return; const rc = resolveConv(me, u, { g: g.id });
+    return send(ws, { t: 'history', with: '#' + g.id, msgs: hist(rc), rcpt: rcptOf(rc, me), bg: db.bgs[g.id] });
   }
   if (m.t === 'gsend') {
     const g = mem(m.g); if (!g) return;
     const text = String(m.text || '').trim().slice(0, 2000); if (!text) return;
-    const x = { f: me, g: g.id, text, ts: Date.now() };
+    const x = { id: rid(), f: me, g: g.id, text, ts: Date.now() }; if (m.eph) x.eph = 1;
     db.msgs.push(x); if (db.msgs.length > 20000) db.msgs.splice(0, db.msgs.length - 20000);
     save();
-    const o = { t: 'msg', from: u.name, to: '#' + g.id, text, ts: x.ts };
+    const o = { t: 'msg', id: x.id, from: u.name, to: '#' + g.id, text, ts: x.ts, ...(x.eph ? { eph: 1 } : {}) };
     return g.members.forEach(k2 => push(k2, o));
   }
   if (m.t === 'gadd') {
@@ -249,6 +362,60 @@ function handle(ws, m) {
     else if (g.owner === me) g.owner = g.members[0];
     save(); return refresh([me, ...g.members]);
   }
+  if (m.t === 'typing') {
+    const rc = resolveConv(me, u, m); if (!rc) return;
+    rc.members.forEach(k2 => k2 !== me && push(k2, { t: 'typing', conv: rc.name(k2), from: u.name }));
+    return;
+  }
+  if (m.t === 'read') {
+    const rc = resolveConv(me, u, m); if (!rc) return;
+    const ts = Math.min(+m.ts || 0, Date.now()), r = db.reads[rc.id] = db.reads[rc.id] || {};
+    const prev = r[me] || 0; if (ts < prev) return;
+    r[me] = ts;
+    db.msgs.forEach(x => { if (x.eph && !x.exp && rc.match(x) && rc.members.every(k2 => k2 === x.f || (db.reads[rc.id][k2] || 0) >= x.ts)) {
+      x.exp = Date.now() + EPH_MS; rc.members.forEach(k2 => push(k2, { t: 'eph', conv: rc.name(k2), id: x.id, left: EPH_MS })); } });
+    save();
+    if (ts > prev && u.rr !== false) rc.members.forEach(k2 => k2 !== me && db.users[k2].rr !== false && push(k2, { t: 'rcpt', conv: rc.name(k2), from: u.name, ts }));
+    return;
+  }
+  if (m.t === 'react') {
+    const rc = resolveConv(me, u, m); if (!rc || !QUICK.includes(m.e)) return;
+    const x = findMsg(m.id, rc); if (!x || x.sys) return;
+    x.rx = x.rx || {}; if (x.rx[me] === m.e) delete x.rx[me]; else x.rx[me] = m.e;
+    save(); const rx = rxOut(x);
+    return rc.members.forEach(k2 => push(k2, { t: 'rx', conv: rc.name(k2), id: x.id, rx }));
+  }
+  if (m.t === 'del') {
+    const rc = resolveConv(me, u, m); if (!rc) return;
+    const x = findMsg(m.id, rc); if (!x || x.f !== me || x.sys) return;
+    db.msgs = db.msgs.filter(y => y !== x); save();
+    return rc.members.forEach(k2 => push(k2, { t: 'del', conv: rc.name(k2), id: x.id }));
+  }
+  if (m.t === 'prefs') {
+    if (typeof m.rr === 'boolean') u.rr = m.rr;
+    if (typeof m.po === 'boolean') u.po = m.po;
+    save(); presPush(me); return refresh([me]);
+  }
+  if (m.t === 'cstart') {
+    const g = mem(m.g); if (!g || !CHN[m.kind]) return;
+    if (chals.has(g.id)) return err('Un défi est déjà en cours dans ce groupe');
+    if (Date.now() - (lastChal.get(g.id) || 0) < 10000) return err('Laisse souffler le groupe quelques secondes 😅');
+    if (g.members.filter(isOn).length < 2) return err('Il faut au moins 2 membres connectés pour lancer un défi');
+    const c = makeChal(m.kind), id = rid();
+    const ch = { id, kind: m.kind, ans: c.ans, show: c.show, guess: !!c.guess, by: me, joined: new Set(), tries: new Map() };
+    ch.timer = setTimeout(() => endChal(g.id, null), c.ms); chals.set(g.id, ch);
+    return g.members.forEach(k2 => push(k2, { t: 'chal', g: '#' + g.id, id, kind: m.kind, q: c.q, by: u.name, left: c.ms }));
+  }
+  if (m.t === 'cjoin') { const g = mem(m.g), ch = g && chals.get(g.id); if (ch && ch.id === m.id) ch.joined.add(me); return; }
+  if (m.t === 'cans') {
+    const g = mem(m.g), ch = g && chals.get(g.id); if (!ch || ch.id !== m.id) return;
+    const now = Date.now(); if (now - (ch.tries.get(me) || 0) < 700) return; ch.tries.set(me, now); ch.joined.add(me);
+    const a = norm(m.a).replace('−', '-').slice(0, 120), fb = msg => send(ws, { t: 'cfb', g: '#' + g.id, id: ch.id, msg });
+    if (ch.guess) { const n = parseInt(a, 10); if (!(n >= 1 && n <= 100)) return fb('Entre 1 et 100 !');
+      if (String(n) !== ch.ans) return fb(n < +ch.ans ? '⬆️ Plus grand' : '⬇️ Plus petit'); }
+    else if (a !== ch.ans) return fb('❌ Raté, réessaie !');
+    return endChal(g.id, me);
+  }
   if (m.t === 'history' && m.with === '!ai')
     return send(ws, { t: 'history', with: '!ai', msgs: (db.ai[me] || []).slice(-100).map(x => ({ from: x.role === 'user' ? u.name : 'Flamme Rouge', text: x.content, ts: x.ts || 0 })) });
   if (m.t === 'ai') {
@@ -260,8 +427,10 @@ function handle(ws, m) {
     return;
   }
   if (m.t === 'profile') {
-    const a = (m.p && m.p.a) || {}, cl = (v, n) => Math.max(0, Math.min(n - 1, v | 0));
-    u.profile = { a: { sk: cl(a.sk, 6), hair: cl(a.hair, 6), hc: cl(a.hc, 8), eyes: cl(a.eyes, 4), mouth: cl(a.mouth, 4), top: cl(a.top, 8), acc: cl(a.acc, 4), bg: /^[a-z]{2,12}$/.test(a.bg) ? a.bg : 'sunset' },
+    const a = (m.p && m.p.a) || {}, pa = (u.profile && u.profile.a) || {}, w = u.wins | 0, cl = (v, n) => Math.max(0, Math.min(n - 1, v | 0));
+    const pick = (k, n) => LOCK[k][cl(a[k], n)] <= w ? cl(a[k], n) : (LOCK[k][cl(pa[k], n)] <= w ? cl(pa[k], n) : 0);
+    const bgk = LOCK.bg[a.bg] !== undefined && LOCK.bg[a.bg] <= w ? a.bg : (LOCK.bg[pa.bg] !== undefined && LOCK.bg[pa.bg] <= w ? pa.bg : 'sunset');
+    u.profile = { a: { sk: cl(a.sk, 6), hair: pick('hair', 6), hc: pick('hc', 8), eyes: cl(a.eyes, 4), mouth: cl(a.mouth, 4), top: pick('top', 8), acc: pick('acc', 4), bg: bgk },
       bio: clean(m.p && m.p.bio, 80), mood: [...String((m.p && m.p.mood) || '')].slice(0, 2).join('') };
     save(); return refresh(mates(me));
   }
@@ -280,15 +449,15 @@ function handle(ws, m) {
     const sv = msv(m.s); if (!sv || !sv.channels.some(c => c.id === m.c)) return;
     if (!can(sv, me, 'write')) return err('Tu n’as pas le droit d’écrire ici');
     const text = String(m.text || '').trim().slice(0, 2000); if (!text) return;
-    const x = { f: me, s: sv.id, c: m.c, text, ts: Date.now() };
+    const x = { id: rid(), f: me, s: sv.id, c: m.c, text, ts: Date.now() };
     db.msgs.push(x); if (db.msgs.length > 20000) db.msgs.splice(0, db.msgs.length - 20000);
-    save(); const o = { t: 'msg', from: u.name, to: '@' + sv.id + '/' + m.c, text, ts: x.ts };
+    save(); const o = { t: 'msg', id: x.id, from: u.name, to: '@' + sv.id + '/' + m.c, text, ts: x.ts };
     return Object.keys(sv.members).forEach(k2 => push(k2, o));
   }
   if (m.t === 'shistory') {
     const sv = msv(m.s); if (!sv || !sv.channels.some(c => c.id === m.c)) return;
-    const msgs = db.msgs.filter(x => x.s === sv.id && x.c === m.c).slice(-200).map(x => ({ from: db.users[x.f].name, text: x.text, ts: x.ts }));
-    return send(ws, { t: 'history', with: '@' + sv.id + '/' + m.c, msgs });
+    const rc = resolveConv(me, u, { s: sv.id, c: m.c });
+    return send(ws, { t: 'history', with: '@' + sv.id + '/' + m.c, msgs: hist(rc), rcpt: rcptOf(rc, me) });
   }
   if (m.t === 'schan') {
     const sv = msv(m.s); if (!sv || !can(sv, me, 'channels')) return;
@@ -380,18 +549,17 @@ function handle(ws, m) {
     return push(k, { t: 'sig', from: u.name, kind: m.kind, video: !!m.video, data: m.data });
   }
   if (m.t === 'history') {
-    const msgs = db.msgs.filter(x => (x.f === me && x.to === k) || (x.f === k && x.to === me)).slice(-200)
-      .map(x => ({ from: db.users[x.f].name, to: db.users[x.to].name, text: x.text, ts: x.ts }));
-    return send(ws, { t: 'history', with: db.users[k].name, msgs, bg: db.bgs[[me, k].sort().join('|')] });
+    const rc = resolveConv(me, u, { to: k });
+    return send(ws, { t: 'history', with: db.users[k].name, msgs: hist(rc), rcpt: rcptOf(rc, me), bg: db.bgs[[me, k].sort().join('|')] });
   }
   if (m.t === 'send') {
     const text = String(m.text || '').trim().slice(0, 2000);
     if (!text) return;
-    const x = { f: me, to: k, text, ts: Date.now() };
+    const x = { id: rid(), f: me, to: k, text, ts: Date.now() }; if (m.eph) x.eph = 1;
     db.msgs.push(x);
     if (db.msgs.length > 20000) db.msgs.splice(0, db.msgs.length - 20000);
     save();
-    const o = { t: 'msg', from: u.name, to: db.users[k].name, text, ts: x.ts };
+    const o = { t: 'msg', id: x.id, from: u.name, to: db.users[k].name, text, ts: x.ts, ...(x.eph ? { eph: 1 } : {}) };
     push(me, o); push(k, o);
   }
 }
@@ -407,7 +575,7 @@ wss.on('connection', (ws, req) => {
     if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
     try { handle(ws, m); } catch (e) { send(ws, { t: 'err', msg: 'Erreur serveur' }); }
   });
-  ws.on('close', () => { const st = online.get(ws.k); if (st) st.delete(ws); if (ws.room) vleave(ws.k, ws.room); });
+  ws.on('close', () => { const st = online.get(ws.k); if (st) { st.delete(ws); if (!st.size && db.users[ws.k]) { db.users[ws.k].seen = Date.now(); presPush(ws.k); } } if (ws.room) vleave(ws.k, ws.room); });
 });
 setInterval(() => wss.clients.forEach(c => { if (!c.alive) return c.terminate(); c.alive = false; c.ping(); }), 30000).unref();
 
